@@ -2920,6 +2920,135 @@ async def handle_clients_command(update: Update, context: ContextTypes.DEFAULT_T
     await _send_clients_report(context.bot)
 
 
+# ── MORNING CLIENT CHECK-IN (sends as G via Telethon) ─────────────────────────
+# Every morning at 9am PST, Jarvis sends a friendly check-in to every group in
+# the "G clients" Telegram folder, from G's own account (Telethon), rotating
+# through 10 message variants by day-of-year so it never looks repetitive.
+# Groups whose name matches CHECKIN_EXCLUDE_PATTERNS, plus any blocked chat,
+# are skipped. Owner commands: /checkin_preview (dry run), /checkin_now.
+CHECKIN_EXCLUDE_PATTERNS = ("lacoon", "quickfi", "quick fi")
+
+CHECKIN_MESSAGES = [
+    "Hello team, hope everyone is doing great. Just checking in to make sure things are going smoothly on your end. Let me know if there is anything I can do to make your experience at Xeebi better.",
+    "Good morning team, I hope you are all doing well. Wanted to touch base and see how everything is going. If there is anything I can help with to improve your experience at Xeebi, just say the word.",
+    "Hey team, hope you are having a great start to the day. Checking in to see if everything is running well on your side. Always happy to help make your Xeebi experience better, so let me know what you need.",
+    "Hello team, hope all is well. Just a quick check in to make sure things are on track. If there is anything at all I can do to improve how we are supporting you at Xeebi, I am here for it.",
+    "Good morning team, hope everyone is doing great. Reaching out to see how things are going and whether there is anything you need from our side. We are always looking to make your experience at Xeebi better.",
+    "Hi team, hope your week is going well. Wanted to check in and confirm everything is running the way you would expect. Let me know if there is anything I can do to make things smoother at Xeebi.",
+    "Hello team, hope you are all doing great. Just checking in to make sure you are happy with how things are going. If there is anything we can improve on the Xeebi side, I would love to hear it.",
+    "Morning team, hope everything is going well for you. Touching base to see if there is anything you need or anything we can do better. Making your experience at Xeebi a great one is the goal.",
+    "Hey team, hope you are doing great today. Quick check in to make sure things are going smoothly and to ask if there is anything I can help with. Always here to make Xeebi work better for you.",
+    "Hello team, hope everyone is well. Wanted to reach out and see how things are going on your end. If there is anything I can do to make your experience at Xeebi better, please do not hesitate to let me know.",
+]
+
+
+def is_checkin_excluded(name) -> bool:
+    """True if this client group should be skipped for the morning check-in."""
+    if not name:
+        return False
+    n = str(name).strip().lower()
+    return any(pat in n for pat in CHECKIN_EXCLUDE_PATTERNS)
+
+
+def _checkin_message_for_today():
+    """Pick today's variant, rotating through all 10 by day-of-year."""
+    idx = datetime.now(TZ).timetuple().tm_yday % len(CHECKIN_MESSAGES)
+    return CHECKIN_MESSAGES[idx], idx
+
+
+async def _resolve_checkin_targets():
+    """Return (targets, skipped): targets is a list of (entity, chat_name) from
+    the G clients folder, minus blocked chats and check-in exclusions."""
+    peers = await _get_clients_folder_peers()
+    targets, skipped = [], []
+    for peer in peers:
+        try:
+            entity = await telethon_client.get_entity(peer)
+        except Exception:
+            continue
+        chat_name = (getattr(entity, "title", None)
+                     or " ".join(filter(None, [getattr(entity, "first_name", None),
+                                               getattr(entity, "last_name", None)]))
+                     or "Unknown chat")
+        if is_blocked_chat(chat_name):
+            skipped.append(f"{chat_name} (blocked)")
+            continue
+        if is_checkin_excluded(chat_name):
+            skipped.append(f"{chat_name} (excluded)")
+            continue
+        targets.append((entity, chat_name))
+    return targets, skipped
+
+
+async def _run_morning_checkin(bot, dry_run: bool = False):
+    """Send (or preview) today's check-in to every eligible client group."""
+    try:
+        targets, skipped = await _resolve_checkin_targets()
+    except ValueError as e:
+        await bot.send_message(chat_id=OWNER_TELEGRAM_ID, text=f"⚠️ Check-in: {e}")
+        return
+    except Exception as e:
+        await bot.send_message(chat_id=OWNER_TELEGRAM_ID,
+                               text=f"⚠️ Check-in failed to resolve client groups: {e}")
+        return
+
+    message, idx = _checkin_message_for_today()
+    date_line = datetime.now(TZ).strftime("%A, %B %-d")
+
+    sent, failed = [], []
+    if not dry_run:
+        for entity, chat_name in targets:
+            try:
+                await telethon_client.send_message(entity, message)
+                sent.append(chat_name)
+            except Exception as e:
+                failed.append(f"{chat_name}: {e}")
+
+    head = "🔎 Check-in PREVIEW (nothing sent)" if dry_run else "✅ Morning check-in sent"
+    lines = [head, f"{date_line} — variant #{idx + 1} of {len(CHECKIN_MESSAGES)}", "",
+             f"Message:\n{message}", ""]
+    if dry_run:
+        lines.append(f"Would message {len(targets)} group(s):")
+        lines += [f"  • {n}" for _, n in targets]
+    else:
+        lines.append(f"Messaged {len(sent)} group(s):")
+        lines += [f"  • {n}" for n in sent]
+    if failed:
+        lines += ["", f"⚠️ Failed ({len(failed)}):"] + [f"  • {f}" for f in failed]
+    if skipped:
+        lines += ["", f"Skipped ({len(skipped)}):"] + [f"  • {s}" for s in skipped]
+
+    for chunk in _split_for_telegram("\n".join(lines)):
+        await bot.send_message(chat_id=OWNER_TELEGRAM_ID, text=chunk)
+
+
+async def morning_checkin_job(context):
+    await _run_morning_checkin(context.bot, dry_run=False)
+
+
+async def handle_checkin_preview_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.message.from_user.id != OWNER_TELEGRAM_ID:
+        try:
+            await update.message.delete()
+        except Exception:
+            pass
+        return
+    await update.message.reply_text("Previewing today's client check-in (dry run, nothing sent)…")
+    await _run_morning_checkin(context.bot, dry_run=True)
+
+
+async def handle_checkin_now_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.message.from_user.id != OWNER_TELEGRAM_ID:
+        try:
+            await update.message.delete()
+        except Exception:
+            pass
+        return
+    await update.message.reply_text("Sending today's client check-in now, sir…")
+    await _run_morning_checkin(context.bot, dry_run=False)
+
+
+
 # ── XEEBI SALES FORCE: CONFIG + CLIENT ───────────────────────────────────────
 # Jarvis talks to Xeebi Sales Force with his own revocable agent token. The
 # server enforces the route allowlist; this code only adds owner-only access
@@ -4181,6 +4310,11 @@ async def post_init(application):
         time=dt_time(hour=9, minute=0, tzinfo=TZ),
         name="daily_clients_report",
     )
+    application.job_queue.run_daily(
+        morning_checkin_job,
+        time=dt_time(hour=9, minute=0, tzinfo=TZ),
+        name="morning_checkin",
+    )
     application.job_queue.run_repeating(check_followups_job, interval=7200, first=60)
     # Keep polling as a 5-min safety fallback (real-time events handle the rest)
     application.job_queue.run_repeating(check_reply_monitoring_job, interval=300, first=180)
@@ -4216,6 +4350,8 @@ def main():
     app.add_handler(CommandHandler("pending",     handle_pending_command))
     app.add_handler(CommandHandler("brief",       handle_brief_command))
     app.add_handler(CommandHandler("clients",     handle_clients_command))
+    app.add_handler(CommandHandler("checkin_preview", handle_checkin_preview_command))
+    app.add_handler(CommandHandler("checkin_now",     handle_checkin_now_command))
     app.add_handler(CommandHandler("groups",      handle_groups_command))
     app.add_handler(CommandHandler("watch",       handle_watch_command))
     app.add_handler(CommandHandler("watches",     handle_watches_command))
